@@ -131,6 +131,34 @@ with stochastic rounding; on TPU the update is a fused Pallas kernel.
 Uroboros (`memarch_jax/memarch_jax/hoop.py`, flags `--hoop` / `--hoop_budget`) is a new experimental component
 under development; details will be published after validation.
 
+## AWS Trainium (trn2) port
+
+Since Nov 16 training runs on one AWS `trn2.48xlarge` (16 Trainium2 chips, 64 logical NeuronCores) with its own
+training step written over JAX + NKI kernels instead of the stock Neuron framework path. Code: `trainium/`.
+
+- **Two-stage schedule.** First only the fishki (and their router) train on a frozen trunk until they give a real
+  contribution; then the whole model trains. On the checkpoint at step 62,380 the fishki ablation shows
+  `fish_gain` = +0.27 nats on the mixed eval (2.52 with fishki vs 2.79 without).
+- **Unfrozen trunk** trains through the SBH scheme (`memarch_jax/stefan_accretion.py`, flag `RST`): a cheap
+  backward for the trunk with per-ring boundary metrics, FP8 (e5m2) gradients with per-row power-of-two scales.
+- **Throughput.** Frozen-trunk step measured at ~650k tokens/s on the chip; the full unfrozen step is projected at
+  ~1.23M tokens/s from the compiler's simulator (`perf_sim`) and has not yet been measured end to end.
+- **Neuron compiler pitfalls found on the way** (neuronx-cc 2.28, verified in the instruction-level simulator
+  BIRSim against CPU): `frexp`/integer shifts, `log`/`log2` outside ~[1e-20, 4e19], scatter-add with repeated
+  indices and `isfinite` can be miscompiled; the code avoids all of them (see comments around `pow2_scale`,
+  `_scatter_add_exact`).
+- **Robustness for long spot runs:** NaN/Inf checks before every checkpoint and after the first live steps,
+  rollback of trunk + active fishki, resume of the full optimizer state, S3 outages waited out without losing data,
+  rare-word CE sampled with importance weights so no target is systematically dropped.
+
+| path | contents |
+|---|---|
+| `trainium/trn/` | training entry (`train_trn.py`), sharded step (`meshstep2.py`), checkpoints, guards, rollback, NKI kernels |
+| `trainium/memarch_jax/` | model, Instinct, SBH scheme, CE/tail kernels (fork of the TPU package) |
+| `trainium/tests/` | CPU tests (`python tests/<name>.py`) |
+
+Launch/infrastructure scripts (instances, buckets, IAM) are not published.
+
 ## Layout
 
 | path | contents |
@@ -152,7 +180,7 @@ Code comments are in Ukrainian.
 
 ## Status and next steps
 
-**The main training run started on Nov 12, 2026** (~12B total / ~2B active per word in the finished model, target: a coding LLM with strong Ukrainian), at 550k tokens/s on 8 TPU v6e chips. The fishki final phase (full sets per text kind with the router) and distillation from Qwen3.6-35B-A3B are planned for the later part of training. Next: recall and benchmarks on the first checkpoints, long-context tests of the memory system.
+**The main training run started on Nov 12, 2026** (~12B total / ~2B active per word in the finished model, target: a coding LLM with strong Ukrainian), at 550k tokens/s on 8 TPU v6e chips, and moved to AWS Trainium on Nov 16 (see above). Dec 9: the frozen-trunk stage is done (checkpoint 62,380, fishki contribute +0.27 nats); the unfrozen-trunk stage is ready to launch after a series of fixes for the chip (see the Trainium section). The fishki final phase (full sets per text kind with the router) is planned for the later part of training. In parallel we research cheap knowledge transfer from a larger model's weights into this one. Next: recall and benchmarks on checkpoints, long-context tests of the memory system.
 
 ## License
 
